@@ -1335,6 +1335,54 @@ async function parseAgFromPdf(pdf: any): Promise<ParsedItem[]> {
 
 
 /* =========================================================
+   CHIVILCOY BOMBAS
+   ========================================================= */
+
+/**
+ * Formatos soportados de Chivilcoy Bombas (familia TD 30-):
+ *
+ * PRESUPUESTO / REMITO:
+ *   0005 U 1 CHEVROLET 400-CHEVY-S/SPORT 71.546,49 ...
+ *
+ * FACTURA:
+ *   O526 U 1 TOYOTA HILUX ... 21,0% 109.671,23 ...
+ *   I4323 U 1 Peugeot Boxer ... 21,0% 210.000,00 ...
+ *
+ * Los PDFs pueden contener Original + Duplicado. Para stock procesamos
+ * solamente el bloque Original, evitando duplicar las cantidades.
+ */
+function parseChivilcoy(text: string): ParsedItem[] {
+  const items: ParsedItem[] = [];
+
+  const originalOnly = text.split(/\bDuplicado\b/i)[0] ?? text;
+
+  const lines = originalOnly
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+
+  const rowRegex =
+    /^([A-Z0-9][A-Z0-9/-]*)\s+U\s+(\d+(?:[.,]\d+)?)\s+(.+?)\s+(?:\d{1,2}(?:[.,]\d+)?%\s+)?\d{1,3}(?:\.\d{3})*,\d{2}\b.*$/i;
+
+  for (const line of lines) {
+    const match = line.match(rowRegex);
+    if (!match) continue;
+
+    const supplierCode = normalizeCode(match[1]);
+    const quantity = parseQuantity(match[2]);
+    const description = cleanDescription(match[3]);
+
+    if (!isReasonableCode(supplierCode) || !description || quantity <= 0) {
+      continue;
+    }
+
+    items.push({ supplierCode, description, quantity });
+  }
+
+  return consolidate(items);
+}
+
+/* =========================================================
 
    GENÉRICOS
 
@@ -1472,7 +1520,7 @@ function parseGenericNumericTable(text: string): ParsedItem[] {
 
 
 
-type KnownFormat = "ZF" | "VMG" | "SERRAT" | "CAPEMI" | "AG";
+type KnownFormat = "ZF" | "VMG" | "SERRAT" | "CAPEMI" | "AG" | "CHIVILCOY";
 
 
 
@@ -1526,6 +1574,16 @@ function detectFormatFromSelectedBrands(
     .join(" | ")
 
     .toUpperCase();
+
+  // Chivilcoy Bombas = familia TD 30-.
+  if (
+    selectedBrands.some(
+      (brand) => String(brand.prefix ?? "").trim() === "30"
+    ) &&
+    (names.includes("CHIVILCOY") || names.includes("BOMBAS"))
+  ) {
+    return "CHIVILCOY";
+  }
 
 
 
@@ -1620,6 +1678,15 @@ function detectFormatFromSelectedBrands(
 function detectFormatFromPdfText(text: string): KnownFormat | null {
 
   const haystack = text.toUpperCase();
+
+  if (
+    haystack.includes("CHIVILCOYBOMBAS.COM.AR") ||
+    haystack.includes("INFO@CHIVILCOYBOMBAS.COM.AR") ||
+    haystack.includes("CARO DIONISIO ANTONIO") ||
+    haystack.includes("20-07625247-6")
+  ) {
+    return "CHIVILCOY";
+  }
 
 
 
@@ -1766,6 +1833,10 @@ function runKnownParser(format: KnownFormat, text: string): ParserResult {
     case "AG":
 
       return { parser: "AG", items: parseAg(text) };
+
+    case "CHIVILCOY":
+
+      return { parser: "CHIVILCOY", items: parseChivilcoy(text) };
 
   }
 
@@ -1918,6 +1989,8 @@ function parseInvoice(
     { parser: "CAPEMI_FALLBACK", items: parseCapemi(text) },
 
     { parser: "AG_FALLBACK", items: parseAg(text) },
+
+    { parser: "CHIVILCOY_FALLBACK", items: parseChivilcoy(text) },
 
   ];
 
