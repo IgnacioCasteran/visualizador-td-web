@@ -411,6 +411,7 @@ export default function SalesStatisticsPage() {
         useState<BrandRow[]>([]);
     const [products, setProducts] =
         useState<ProductStat[]>([]);
+    const [exportingOrder, setExportingOrder] = useState(false);
     const [loading, setLoading] =
         useState(false);
     const [error, setError] =
@@ -1325,77 +1326,156 @@ export default function SalesStatisticsPage() {
         }
     }
 
-    function exportOrderExcel() {
-        const orderRows = filteredProducts
-            .filter(
-                (product) =>
-                    product.units > 0
-            )
-            .map((product) => ({
-                Codigo: product.code,
-                Cantidad: Number(
-                    product.units.toFixed(3)
-                ),
-            }));
+    async function exportOrderExcel() {
+        if (loading || exportingOrder) return;
 
-        if (orderRows.length === 0) {
-            setError(
-                "No hay productos con cantidad positiva para exportar."
-            );
+        const selectedProducts = filteredProducts.filter(
+            (product) => product.units > 0
+        );
+
+        if (appliedBrandFilter === "all" && selectedProducts.length === 0) {
+            setError("No hay productos con cantidad positiva para exportar.");
             return;
         }
 
-        const worksheet =
-            XLSX.utils.json_to_sheet(orderRows);
+        setExportingOrder(true);
+        setError(null);
 
-        worksheet["!cols"] = [
-            { wch: 22 },
-            { wch: 12 },
-        ];
+        try {
+            type ExportArticle = {
+                erp_id: number;
+                code: string | null;
+                name: string | null;
+                stock: number | string | null;
+            };
 
-        const workbook =
-            XLSX.utils.book_new();
+            const articles: ExportArticle[] = [];
+            const unitsById = new Map(
+                filteredProducts.map((product) => [product.articleId, product.units])
+            );
 
-        XLSX.utils.book_append_sheet(
-            workbook,
-            worksheet,
-            "Pedido"
-        );
+            if (appliedBrandFilter !== "all") {
+                // Traer la familia completa, incluso artículos sin ventas o sin stock.
+                // Paginación por ID para no quedar limitados a 1000 registros.
+                let lastId: number | null = null;
+                while (true) {
+                    let query = supabase
+                        .from("articles")
+                        .select("erp_id,code,name,stock")
+                        .eq("brand_id", Number(appliedBrandFilter))
+                        .order("erp_id", { ascending: true })
+                        .limit(500);
 
-        const customerPart =
-            appliedCustomerId !== null
-                ? `_Cliente_${appliedCustomerId}`
-                : "";
+                    if (lastId !== null) query = query.gt("erp_id", lastId);
+                    const { data, error } = await query;
+                    if (error) throw new Error(error.message);
+                    const batch = (data ?? []) as ExportArticle[];
+                    if (batch.length === 0) break;
+                    articles.push(...batch);
+                    lastId = Number(batch[batch.length - 1].erp_id);
+                }
+            } else {
+                // Sin familia seleccionada, conservar la exportación anterior.
+                const ids = Array.from(new Set(selectedProducts.map(p => p.articleId)));
+                for (let index = 0; index < ids.length; index += 400) {
+                    const { data, error } = await supabase
+                        .from("articles")
+                        .select("erp_id,code,name,stock")
+                        .in("erp_id", ids.slice(index, index + 400));
+                    if (error) throw new Error(error.message);
+                    articles.push(...((data ?? []) as ExportArticle[]));
+                }
+            }
 
-        const selectedBrandForExport =
-            appliedBrandFilter !== "all"
-                ? brands.find(
-                      (brand) =>
-                          String(brand.erp_id) ===
-                          appliedBrandFilter
-                  )
-                : null;
+            const articlesById = new Map(articles.map(article => [Number(article.erp_id), article]));
+            function currentStock(article: ExportArticle | undefined): number | string {
+                const value = article?.stock;
+                if (value === null || value === undefined || String(value).trim() === "") return "Sin datos";
+                const numeric = Number(value);
+                return Number.isFinite(numeric) ? numeric : "Sin datos";
+            }
 
-        const brandPart =
-            selectedBrandForExport?.prefix
-                ? `_Familia_${selectedBrandForExport.prefix}`
-                : appliedBrandFilter !== "all"
-                  ? `_Familia_${appliedBrandFilter}`
-                  : "";
+            const orderRows = appliedBrandFilter !== "all"
+                ? articles.map((article) => ({
+                    Codigo: article.code || `ID ${article.erp_id}`,
+                    Descripcion: article.name || "Sin descripción",
+                    "Cantidad Vendidas": Math.max(0, Number((unitsById.get(Number(article.erp_id)) ?? 0).toFixed(3))),
+                    Stock: currentStock(article),
+                })).sort((a, b) =>
+                    b["Cantidad Vendidas"] - a["Cantidad Vendidas"] ||
+                    a.Codigo.localeCompare(b.Codigo, "es", { numeric: true })
+                )
+                : selectedProducts.map((product) => ({
+                    Codigo: product.code,
+                    Descripcion: product.name,
+                    "Cantidad Vendidas": Number(product.units.toFixed(3)),
+                    Stock: currentStock(articlesById.get(product.articleId)),
+                }));
 
-        const zonePart =
-            appliedZoneFilter !== "all"
-                ? `_Zona_${appliedZoneFilter}`
-                : "";
+            if (orderRows.length === 0) {
+                setError("No hay artículos en la familia seleccionada para exportar.");
+                return;
+            }
 
-        const fileName =
-            `Pedido_${appliedFromDate}_${appliedToDate}${customerPart}${brandPart}${zonePart}.xlsx`;
+            const worksheet = XLSX.utils.json_to_sheet(orderRows, {
+                header: ["Codigo", "Descripcion", "Cantidad Vendidas", "Stock"],
+            });
+            worksheet["!cols"] = [
+                { wch: 22 },
+                { wch: 85 },
+                { wch: 22 },
+                { wch: 15 },
+            ];
 
-        XLSX.writeFile(
-            workbook,
-            sanitizeFilePart(fileName.replace(".xlsx", "")) +
-                ".xlsx"
-        );
+            const workbook =
+                XLSX.utils.book_new();
+
+            XLSX.utils.book_append_sheet(
+                workbook,
+                worksheet,
+                "Pedido"
+            );
+
+            const customerPart =
+                appliedCustomerId !== null
+                    ? `_Cliente_${appliedCustomerId}`
+                    : "";
+
+            const selectedBrandForExport =
+                appliedBrandFilter !== "all"
+                    ? brands.find(
+                          (brand) =>
+                              String(brand.erp_id) ===
+                              appliedBrandFilter
+                      )
+                    : null;
+
+            const brandPart =
+                selectedBrandForExport?.prefix
+                    ? `_Familia_${selectedBrandForExport.prefix}`
+                    : appliedBrandFilter !== "all"
+                      ? `_Familia_${appliedBrandFilter}`
+                      : "";
+
+            const zonePart =
+                appliedZoneFilter !== "all"
+                    ? `_Zona_${appliedZoneFilter}`
+                    : "";
+
+            const fileName =
+                `Pedido_${appliedFromDate}_${appliedToDate}${customerPart}${brandPart}${zonePart}.xlsx`;
+
+            XLSX.writeFile(
+                workbook,
+                sanitizeFilePart(fileName.replace(".xlsx", "")) +
+                    ".xlsx"
+            );
+        } catch (caughtError) {
+            console.error("Error exportando pedido:", caughtError);
+            setError(caughtError instanceof Error ? caughtError.message : "No se pudo exportar el pedido.");
+        } finally {
+            setExportingOrder(false);
+        }
     }
 
     function applyPreset(
@@ -1898,8 +1978,8 @@ export default function SalesStatisticsPage() {
     return (
         <main className="min-h-screen bg-slate-50 text-gray-900">
             <LoadingOverlay
-                visible={loading}
-                text="Calculando estadísticas..."
+                visible={loading || exportingOrder}
+                text={exportingOrder ? "Consultando stock y generando Excel..." : "Calculando estadísticas..."}
             />
 
             <AppNavbar
@@ -2684,15 +2764,15 @@ export default function SalesStatisticsPage() {
                                 type="button"
                                 onClick={exportOrderExcel}
                                 disabled={
-                                    loading ||
-                                    filteredProducts.every(
-                                        (product) =>
-                                            product.units <= 0
-                                    )
+                                    loading || exportingOrder ||
+                                    (appliedBrandFilter === "all" &&
+                                        filteredProducts.every(
+                                            (product) => product.units <= 0
+                                        ))
                                 }
                                 className="inline-flex items-center justify-center rounded-xl bg-green-700 px-4 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-green-800 disabled:cursor-not-allowed disabled:opacity-50"
                             >
-                                Exportar pedido Excel
+                                {exportingOrder ? "Exportando..." : "Exportar pedido Excel"}
                             </button>
                         </div>
                     </div>
