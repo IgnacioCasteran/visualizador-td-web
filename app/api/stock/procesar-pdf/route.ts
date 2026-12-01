@@ -312,6 +312,55 @@ function parseZf(text: string): ParsedItem[] {
 
 
 
+/* TRW / ZF: lector exclusivo para códigos alfanuméricos Jxx9999S(R/L).
+ * Se reconstruyen las filas visuales sin modificar el parser ZF original.
+ */
+async function parseTrwFromPdf(pdf: any): Promise<ParsedItem[]> {
+  const items: ParsedItem[] = [];
+  const rowRegex = /^\s*\d+\s+(J[A-Z]{2}\d{4}S[A-Z]?|\d{3}\s+\d{3})\s+(.+?)\s+(\d+(?:[.,]\d+)?)\s*PZA\s+[\d.,]+\s+[\d.,]+\s+[\d.,]+\s*$/i;
+
+  for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+    const page = await pdf.getPage(pageNumber);
+    const content = await page.getTextContent();
+    const positioned: Array<{ text: string; x: number; y: number }> =
+      (content.items ?? [])
+        .map((item: any) => ({
+          text: String(item?.str ?? "").replace(/\s+/g, " ").trim(),
+          x: Number(item?.transform?.[4]),
+          y: Number(item?.transform?.[5]),
+        }))
+        .filter((item: { text: string; x: number; y: number }) =>
+          item.text && Number.isFinite(item.x) && Number.isFinite(item.y)
+        );
+    positioned.sort((a, b) => b.y - a.y || a.x - b.x);
+
+    const rows: Array<{ y: number; cells: typeof positioned }> = [];
+    for (const item of positioned) {
+      let row = rows.find((candidate) => Math.abs(candidate.y - item.y) <= 1.8);
+      if (!row) {
+        row = { y: item.y, cells: [] };
+        rows.push(row);
+      }
+      row.cells.push(item);
+    }
+
+    for (const row of rows) {
+      const line = row.cells.sort((a, b) => a.x - b.x)
+        .map((cell) => cell.text).join(" ").replace(/\s+/g, " ").trim();
+      const match = line.match(rowRegex);
+      if (!match) continue;
+      const quantity = parseQuantity(match[3]);
+      if (quantity <= 0) continue;
+      items.push({
+        supplierCode: normalizeCode(match[1]),
+        description: cleanDescription(match[2]),
+        quantity,
+      });
+    }
+  }
+  return consolidate(items);
+}
+
 /* =========================================================
 
    VMG
@@ -2292,6 +2341,15 @@ export async function POST(request: Request) {
 
       }
 
+    } else if (
+      pdfDetectedFormat === "ZF" &&
+      /\bJ[A-Z]{2}\d{4}S[A-Z]?\b/i.test(text)
+    ) {
+      // Solo facturas ZF con códigos TRW; los demás formatos no cambian.
+      parsed = {
+        parser: "TRW_ZF_GEOMETRIC",
+        items: await parseTrwFromPdf(pdf),
+      };
     } else {
 
       // ZF, VMG y CAPEMI siguen exactamente con la lógica que ya funciona.
