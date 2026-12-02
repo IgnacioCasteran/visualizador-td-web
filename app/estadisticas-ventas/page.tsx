@@ -1395,22 +1395,23 @@ export default function SalesStatisticsPage() {
                 return Number.isFinite(numeric) ? numeric : "Sin datos";
             }
 
-            const orderRows = appliedBrandFilter !== "all"
+            const orderRows = (appliedBrandFilter !== "all"
                 ? articles.map((article) => ({
                     Codigo: article.code || `ID ${article.erp_id}`,
                     Descripcion: article.name || "Sin descripción",
-                    "Cantidad Vendidas": Math.max(0, Number((unitsById.get(Number(article.erp_id)) ?? 0).toFixed(3))),
                     Stock: currentStock(article),
-                })).sort((a, b) =>
-                    b["Cantidad Vendidas"] - a["Cantidad Vendidas"] ||
-                    a.Codigo.localeCompare(b.Codigo, "es", { numeric: true })
-                )
+                    "Cantidad Vendidas": Math.max(0, Number((unitsById.get(Number(article.erp_id)) ?? 0).toFixed(3))),
+                    Pedido: "",
+                }))
                 : selectedProducts.map((product) => ({
                     Codigo: product.code,
                     Descripcion: product.name,
-                    "Cantidad Vendidas": Number(product.units.toFixed(3)),
                     Stock: currentStock(articlesById.get(product.articleId)),
-                }));
+                    "Cantidad Vendidas": Number(product.units.toFixed(3)),
+                    Pedido: "",
+                }))).sort((a, b) =>
+                    a.Codigo.localeCompare(b.Codigo, "es", { numeric: true })
+                );
 
             if (orderRows.length === 0) {
                 setError("No hay artículos en la familia seleccionada para exportar.");
@@ -1418,11 +1419,12 @@ export default function SalesStatisticsPage() {
             }
 
             const worksheet = XLSX.utils.json_to_sheet(orderRows, {
-                header: ["Codigo", "Descripcion", "Cantidad Vendidas", "Stock"],
+                header: ["Codigo", "Descripcion", "Stock", "Cantidad Vendidas", "Pedido"],
             });
             worksheet["!cols"] = [
                 { wch: 22 },
                 { wch: 85 },
+                { wch: 15 },
                 { wch: 22 },
                 { wch: 15 },
             ];
