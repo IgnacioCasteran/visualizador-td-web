@@ -6,7 +6,6 @@ import {
     useMemo,
     useState,
 } from "react";
-import * as XLSX from "xlsx";
 import { supabase } from "@/lib/supabase/client";
 import LoadingOverlay from "@/components/LoadingOverlay";
 import AppNavbar from "@/components/AppNavbar";
@@ -1401,14 +1400,14 @@ export default function SalesStatisticsPage() {
                     Descripcion: article.name || "Sin descripción",
                     Stock: currentStock(article),
                     "Cantidad Vendidas": Math.max(0, Number((unitsById.get(Number(article.erp_id)) ?? 0).toFixed(3))),
-                    Pedido: "",
+                    Pedido: Math.max(0, Number((unitsById.get(Number(article.erp_id)) ?? 0).toFixed(3))),
                 }))
                 : selectedProducts.map((product) => ({
                     Codigo: product.code,
                     Descripcion: product.name,
                     Stock: currentStock(articlesById.get(product.articleId)),
                     "Cantidad Vendidas": Number(product.units.toFixed(3)),
-                    Pedido: "",
+                    Pedido: Number(product.units.toFixed(3)),
                 }))).sort((a, b) =>
                     a.Codigo.localeCompare(b.Codigo, "es", { numeric: true })
                 );
@@ -1418,25 +1417,20 @@ export default function SalesStatisticsPage() {
                 return;
             }
 
-            const worksheet = XLSX.utils.json_to_sheet(orderRows, {
-                header: ["Codigo", "Descripcion", "Stock", "Cantidad Vendidas", "Pedido"],
+            const { Workbook } = await import("exceljs");
+            const workbook = new Workbook();
+            const worksheet = workbook.addWorksheet("Pedido", {
+                views: [{ state: "frozen", ySplit: 1 }],
             });
-            worksheet["!cols"] = [
-                { wch: 22 },
-                { wch: 85 },
-                { wch: 15 },
-                { wch: 22 },
-                { wch: 15 },
+
+            worksheet.columns = [
+                { header: "Codigo", key: "Codigo", width: 22 },
+                { header: "Descripcion", key: "Descripcion", width: 85 },
+                { header: "Stock", key: "Stock", width: 15 },
+                { header: "Cantidad Vendidas", key: "Cantidad Vendidas", width: 22 },
+                { header: "Pedido", key: "Pedido", width: 15 },
             ];
-
-            const workbook =
-                XLSX.utils.book_new();
-
-            XLSX.utils.book_append_sheet(
-                workbook,
-                worksheet,
-                "Pedido"
-            );
+            worksheet.addRows(orderRows);
 
             const customerPart =
                 appliedCustomerId !== null
@@ -1467,11 +1461,18 @@ export default function SalesStatisticsPage() {
             const fileName =
                 `Pedido_${appliedFromDate}_${appliedToDate}${customerPart}${brandPart}${zonePart}.xlsx`;
 
-            XLSX.writeFile(
-                workbook,
-                sanitizeFilePart(fileName.replace(".xlsx", "")) +
-                    ".xlsx"
-            );
+            const buffer = await workbook.xlsx.writeBuffer();
+            const blob = new Blob([new Uint8Array(buffer)], {
+                type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = sanitizeFilePart(fileName.replace(".xlsx", "")) + ".xlsx";
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
         } catch (caughtError) {
             console.error("Error exportando pedido:", caughtError);
             setError(caughtError instanceof Error ? caughtError.message : "No se pudo exportar el pedido.");
