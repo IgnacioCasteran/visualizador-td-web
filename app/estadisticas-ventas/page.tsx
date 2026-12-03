@@ -4,6 +4,8 @@ import {
     FormEvent,
     useEffect,
     useMemo,
+    useRef,
+    useLayoutEffect,
     useState,
 } from "react";
 import { supabase } from "@/lib/supabase/client";
@@ -78,6 +80,8 @@ type ProductStat = {
     operations: number;
     lastSale: string | null;
 };
+
+type OrderRow = { Codigo: string; Descripcion: string; Stock: number | string; "Cantidad Vendidas": number; Pedido: number };
 
 type BrandStat = {
     brandId: number | null;
@@ -311,6 +315,53 @@ function StatCard({
     );
 }
 
+// Campo de texto numérico: la rueda del mouse nunca modifica el pedido.
+function OrderQuantityInput({ code, rowIndex, value, disabled, onChange, onNavigate }: {
+    rowIndex: number;
+    onNavigate: (direction: -1 | 1) => void;
+    code: string;
+    value: number;
+    disabled: boolean;
+    onChange: (value: number) => void;
+}) {
+    const [editing, setEditing] = useState(false);
+    const [draft, setDraft] = useState("");
+
+    return (
+        <input
+            aria-label={`Pedido ${code}`}
+            data-order-row={rowIndex}
+            onKeyDown={e => {
+                if (e.nativeEvent.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
+                if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter") {
+                    e.preventDefault();
+                    onNavigate(e.key === "ArrowUp" || (e.key === "Enter" && e.shiftKey) ? -1 : 1);
+                }
+            }}
+            type="text"
+            inputMode="decimal"
+            autoComplete="off"
+            value={editing ? draft : String(value)}
+            disabled={disabled}
+            onFocus={e => {
+                setDraft(String(value));
+                setEditing(true);
+                e.currentTarget.select();
+            }}
+            onChange={e => {
+                const text = e.target.value;
+                if (!/^\d*(?:[.,]\d*)?$/.test(text)) return;
+                const numeric = Number(text.replace(",", ".") || "0");
+                if (text !== "." && text !== "," && !Number.isFinite(numeric)) return;
+                setDraft(text);
+                onChange(Number.isFinite(numeric) ? numeric : 0);
+            }}
+            onBlur={() => setEditing(false)}
+            className="w-24 rounded-lg border border-slate-300 bg-white px-2 py-2 text-right font-bold transition-colors hover:border-slate-500 focus:border-red-600 focus:outline-none focus:ring-2 focus:ring-red-100 disabled:cursor-not-allowed disabled:opacity-50"
+        />
+    );
+}
+
 export default function SalesStatisticsPage() {
     const initialRange = getPresetRange("30d");
 
@@ -411,6 +462,14 @@ export default function SalesStatisticsPage() {
     const [products, setProducts] =
         useState<ProductStat[]>([]);
     const [exportingOrder, setExportingOrder] = useState(false);
+    const [orderDraft, setOrderDraft] = useState<{ rows: OrderRow[]; fileName: string; label: string } | null>(null);
+    const [orderSearch, setOrderSearch] = useState("");
+    const [onlyOrdered, setOnlyOrdered] = useState(false);
+    const [orderPage, setOrderPage] = useState(1);
+    const orderTableRef = useRef<HTMLDivElement>(null);
+    const closeOrderDialogRef = useRef<HTMLDialogElement>(null);
+    const pendingOrderFocus = useRef<number | null>(null);
+    const [orderError, setOrderError] = useState("");
     const [loading, setLoading] =
         useState(false);
     const [error, setError] =
@@ -1325,7 +1384,7 @@ export default function SalesStatisticsPage() {
         }
     }
 
-    async function exportOrderExcel() {
+    async function exportOrderExcel(prepare = false) {
         if (loading || exportingOrder) return;
 
         const selectedProducts = filteredProducts.filter(
@@ -1417,21 +1476,6 @@ export default function SalesStatisticsPage() {
                 return;
             }
 
-            const { Workbook } = await import("exceljs");
-            const workbook = new Workbook();
-            const worksheet = workbook.addWorksheet("Pedido", {
-                views: [{ state: "frozen", ySplit: 1 }],
-            });
-
-            worksheet.columns = [
-                { header: "Codigo", key: "Codigo", width: 22 },
-                { header: "Descripcion", key: "Descripcion", width: 85 },
-                { header: "Stock", key: "Stock", width: 15 },
-                { header: "Cantidad Vendidas", key: "Cantidad Vendidas", width: 22 },
-                { header: "Pedido", key: "Pedido", width: 15 },
-            ];
-            worksheet.addRows(orderRows);
-
             const customerPart =
                 appliedCustomerId !== null
                     ? `_Cliente_${appliedCustomerId}`
@@ -1461,6 +1505,57 @@ export default function SalesStatisticsPage() {
             const fileName =
                 `Pedido_${appliedFromDate}_${appliedToDate}${customerPart}${brandPart}${zonePart}.xlsx`;
 
+            if (prepare) {
+                setOrderDraft({ rows: orderRows, fileName, label: `${selectedBrandForExport?.prefix ? selectedBrandForExport.prefix + " - " : ""}${selectedBrandForExport?.name ?? "Todas las familias"} | ${appliedFromDate} al ${appliedToDate}` });
+                setOrderSearch(""); setOnlyOrdered(false); setOrderPage(1); setOrderError("");
+                return;
+            }
+            await downloadOrderWorkbook(orderRows, fileName);
+        } catch (caughtError) {
+            console.error("Error exportando pedido:", caughtError);
+            setError(caughtError instanceof Error ? caughtError.message : "No se pudo exportar el pedido.");
+        } finally {
+            setExportingOrder(false);
+        }
+    }
+
+    async function downloadOrderWorkbook(orderRows: OrderRow[], fileName: string) {
+            const { Workbook } = await import("exceljs");
+            const workbook = new Workbook();
+            const worksheet = workbook.addWorksheet("Pedido", {
+                views: [{ state: "frozen", ySplit: 1 }],
+            });
+
+            worksheet.columns = [
+                { header: "Codigo", key: "Codigo", width: 22 },
+                { header: "Descripcion", key: "Descripcion", width: 85 },
+                { header: "Stock", key: "Stock", width: 15 },
+                { header: "Cantidad Vendidas", key: "Cantidad Vendidas", width: 22 },
+                { header: "Pedido", key: "Pedido", width: 15 },
+            ];
+            worksheet.addRows(orderRows);
+
+            // Formato visual del pedido: encabezado fijo y filas intercaladas.
+            const header = worksheet.getRow(1);
+            header.height = 23;
+            header.eachCell((cell) => {
+                cell.font = { bold: true, color: { argb: "FFFFFFFF" } };
+                cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF334155" } };
+                cell.alignment = { vertical: "middle" };
+            });
+            // Formato condicional: las franjas se recalculan al eliminar filas.
+            worksheet.addConditionalFormatting({
+                ref: `A2:E${worksheet.rowCount}`,
+                rules: [{
+                    type: "expression",
+                    priority: 1,
+                    formulae: ["MOD(ROW(),2)=0"],
+                    style: { fill: { type: "pattern", pattern: "solid", fgColor: { argb: "FFE8EEF5" } } },
+                }],
+            });
+            worksheet.autoFilter = `A1:E${worksheet.rowCount}`;
+
+
             const buffer = await workbook.xlsx.writeBuffer();
             const blob = new Blob([new Uint8Array(buffer)], {
                 type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1473,12 +1568,18 @@ export default function SalesStatisticsPage() {
             link.click();
             link.remove();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
-        } catch (caughtError) {
-            console.error("Error exportando pedido:", caughtError);
-            setError(caughtError instanceof Error ? caughtError.message : "No se pudo exportar el pedido.");
-        } finally {
-            setExportingOrder(false);
-        }
+    }
+
+    async function exportFinalOrder() {
+        if (!orderDraft || exportingOrder) return;
+        const rows = orderDraft.rows.filter(row => row.Pedido > 0);
+        if (!rows.length) { setOrderError("Agregá al menos un artículo al pedido."); return; }
+        setExportingOrder(true); setOrderError("");
+        try {
+            await downloadOrderWorkbook(rows, orderDraft.fileName.replace(/\.xlsx$/, "_Definitivo.xlsx"));
+        } catch (error) {
+            setOrderError(error instanceof Error ? error.message : "No se pudo generar el Excel.");
+        } finally { setExportingOrder(false); }
     }
 
     function applyPreset(
@@ -1977,6 +2078,56 @@ export default function SalesStatisticsPage() {
             appliedCustomerId ||
         customerSearch.trim() !==
             appliedCustomerSearch.trim();
+
+    const draftRows = orderDraft?.rows ?? [];
+    const draftPositive = draftRows.filter(row => row.Pedido > 0).length;
+    const draftUnits = draftRows.reduce((sum, row) => sum + row.Pedido, 0);
+    const draftFiltered = draftRows.map((row, index) => ({ row, index })).filter(({ row }) =>
+        (!onlyOrdered || row.Pedido > 0) && `${row.Codigo} ${row.Descripcion}`.toLocaleLowerCase("es").includes(orderSearch.trim().toLocaleLowerCase("es")));
+    const draftPages = Math.max(1, Math.ceil(draftFiltered.length / 50));
+    const draftPage = Math.min(orderPage, draftPages);
+
+    function focusOrderRow(index: number) {
+        const container = orderTableRef.current;
+        const input = container?.querySelector<HTMLInputElement>(`input[data-order-row="${index}"]`);
+        if (!container || !input || input.disabled) return;
+        input.focus({ preventScroll: true });
+        input.select();
+        const row = input.closest("tr");
+        const header = container.querySelector("thead");
+        const bounds = container.getBoundingClientRect();
+        const rowBounds = (row ?? input).getBoundingClientRect();
+        const visibleTop = bounds.top + (header?.getBoundingClientRect().height ?? 0);
+        const visibleBottom = bounds.top + container.clientHeight;
+        if (rowBounds.top < visibleTop) {
+            container.scrollTop += rowBounds.top - visibleTop;
+        } else if (rowBounds.bottom > visibleBottom) {
+            container.scrollTop += rowBounds.bottom - visibleBottom;
+        }
+    }
+
+    function navigateOrderRow(index: number, direction: -1 | 1) {
+        if (exportingOrder) return;
+        const position = draftFiltered.findIndex(item => item.index === index);
+        if (position < 0) return;
+        const nextPosition = position + direction;
+        const next = draftFiltered[nextPosition];
+        if (!next) return;
+        const nextPage = Math.floor(nextPosition / 50) + 1;
+        if (nextPage === draftPage) {
+            focusOrderRow(next.index);
+        } else {
+            pendingOrderFocus.current = next.index;
+            setOrderPage(nextPage);
+        }
+    }
+
+    useLayoutEffect(() => {
+        const index = pendingOrderFocus.current;
+        if (index === null) return;
+        pendingOrderFocus.current = null;
+        focusOrderRow(index);
+    }, [draftPage]);
 
     return (
         <main className="min-h-screen bg-slate-50 text-gray-900">
@@ -2763,9 +2914,14 @@ export default function SalesStatisticsPage() {
                                 </span>
                             )}
 
+                            <button type="button" onClick={() => exportOrderExcel(true)}
+                                disabled={loading || exportingOrder || (appliedBrandFilter === "all" && filteredProducts.every(product => product.units <= 0))}
+                                className="rounded-xl bg-red-700 px-4 py-2.5 text-sm font-bold text-white shadow-sm cursor-pointer transition-all duration-150 hover:bg-red-800 hover:shadow-md active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-red-400 disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100">
+                                Preparar pedido
+                            </button>
                             <button
                                 type="button"
-                                onClick={exportOrderExcel}
+                                onClick={() => exportOrderExcel()}
                                 disabled={
                                     loading || exportingOrder ||
                                     (appliedBrandFilter === "all" &&
@@ -2773,7 +2929,7 @@ export default function SalesStatisticsPage() {
                                             (product) => product.units <= 0
                                         ))
                                 }
-                                className="inline-flex items-center justify-center rounded-xl bg-green-700 px-4 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-green-800 disabled:cursor-not-allowed disabled:opacity-50"
+                                className="inline-flex items-center justify-center rounded-xl bg-green-700 px-4 py-2.5 text-sm font-bold text-white shadow-sm cursor-pointer transition-all duration-150 hover:bg-green-800 hover:shadow-md active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-green-400 disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100"
                             >
                                 {exportingOrder ? "Exportando..." : "Exportar pedido Excel"}
                             </button>
@@ -3001,6 +3157,74 @@ export default function SalesStatisticsPage() {
                     )}
                 </section>
             </div>
+            {orderDraft && (
+                <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-2 sm:p-5" role="dialog" aria-modal="true" aria-labelledby="order-title">
+                    <div className="flex h-[95dvh] w-full max-w-[1450px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+                        <div className="shrink-0 border-b px-4 py-3 sm:px-6">
+                            <div className="flex items-start justify-between gap-3">
+                                <div><h2 id="order-title" className="text-xl font-bold">Preparar pedido</h2><p className="text-sm text-gray-600">{orderDraft.label}</p></div>
+                                <button type="button" disabled={exportingOrder} onClick={() => closeOrderDialogRef.current?.showModal()} className="cursor-pointer rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-bold transition-all duration-150 hover:border-red-300 hover:bg-red-50 hover:text-red-700 hover:shadow-sm active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-red-400 disabled:cursor-not-allowed disabled:opacity-50">Cerrar</button>
+                            </div>
+                            <p className="mt-2 text-xs text-gray-500">Editá Pedido según necesites. Stock consultado al abrir el preparador. No se modifica el ERP.</p>
+                            <p className="mt-1 text-xs text-gray-500">Teclado: ↑ ↓ para cambiar de artículo · Enter para bajar · Shift + Enter para subir.</p>
+                            <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+                                <span className="rounded-lg bg-gray-100 px-3 py-2">{draftRows.length} artículos</span>
+                                <span className="rounded-lg bg-green-50 px-3 py-2 font-bold text-green-800">{draftPositive} para pedir</span>
+                                <span className="rounded-lg bg-gray-100 px-3 py-2">{Number(draftUnits.toFixed(3))} unidades</span>
+                            </div>
+                            <div className="mt-3 flex flex-wrap gap-2">
+                                <input aria-label="Buscar artículo" placeholder="Buscar código o descripción..." value={orderSearch} onChange={e => { setOrderSearch(e.target.value); setOrderPage(1); }} className="min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm" />
+                                <button type="button" onClick={() => { setOnlyOrdered(v => !v); setOrderPage(1); }} className={`cursor-pointer rounded-lg border px-3 py-2 text-sm font-bold transition-all duration-150 hover:shadow-sm active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-red-400 ${onlyOrdered ? "border-red-700 bg-red-700 text-white hover:bg-red-800" : "border-gray-300 bg-white hover:border-red-300 hover:bg-red-50 hover:text-red-700"}`}>{onlyOrdered ? "Mostrar todos" : "Ocultar pedidos en 0"}</button>
+                            </div>
+                        </div>
+                        <div ref={orderTableRef} className="min-h-0 flex-1 overflow-auto">
+                            <table className="w-full min-w-[680px] text-sm">
+                                <thead className="sticky top-0 z-10 bg-slate-800 text-white"><tr>{["Código", "Descripción", "Stock", "Cantidad vendidas", "Pedido"].map((label, i) => <th key={label} scope="col" className={`px-3 py-3 ${i < 2 ? "text-left" : "text-right"}`}>{label}</th>)}</tr></thead>
+                                <tbody>{draftFiltered.slice((draftPage - 1) * 50, draftPage * 50).map(({ row, index }, i) => (
+                                    <tr key={index} className={`${i % 2 === 0 ? "bg-slate-100" : "bg-white"} border-b border-slate-200 hover:bg-blue-50`}>
+                                        <td className="whitespace-nowrap px-3 py-2 font-bold">{row.Codigo}</td><td className="px-3 py-2">{row.Descripcion}</td><td className="px-3 py-2 text-right">{row.Stock}</td><td className="px-3 py-2 text-right">{row["Cantidad Vendidas"]}</td>
+                                        <td className="px-3 py-2 text-right"><OrderQuantityInput code={row.Codigo} rowIndex={index} onNavigate={direction => navigateOrderRow(index, direction)} value={row.Pedido} disabled={exportingOrder} onChange={value => setOrderDraft(prev => prev ? {...prev, rows: prev.rows.map((r, j) => j === index ? {...r, Pedido: value} : r)} : prev)} /></td>
+                                    </tr>
+                                ))}</tbody>
+                            </table>
+                            {!draftFiltered.length && <p className="p-6 text-center text-gray-500">No hay artículos para mostrar.</p>}
+                        </div>
+                        <div className="shrink-0 border-t bg-white px-4 py-3 sm:px-6">
+                            {orderError && <p role="alert" className="mb-2 text-sm text-red-700">{orderError}</p>}
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 text-sm"><button type="button" disabled={draftPage <= 1} onClick={() => setOrderPage(draftPage - 1)} className="cursor-pointer rounded-lg border border-gray-300 bg-white px-3 py-2 font-medium transition-all duration-150 enabled:hover:border-red-300 enabled:hover:bg-red-50 enabled:hover:text-red-700 enabled:hover:shadow-sm enabled:active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-red-400 disabled:cursor-not-allowed disabled:opacity-40">Anterior</button><span>{draftPage} / {draftPages}</span><button type="button" disabled={draftPage >= draftPages} onClick={() => setOrderPage(draftPage + 1)} className="cursor-pointer rounded-lg border border-gray-300 bg-white px-3 py-2 font-medium transition-all duration-150 enabled:hover:border-red-300 enabled:hover:bg-red-50 enabled:hover:text-red-700 enabled:hover:shadow-sm enabled:active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-red-400 disabled:cursor-not-allowed disabled:opacity-40">Siguiente</button></div>
+                                <button type="button" disabled={exportingOrder || !draftPositive} onClick={exportFinalOrder} className="cursor-pointer rounded-xl bg-green-700 px-4 py-3 text-sm font-bold text-white shadow-sm transition-all duration-150 enabled:hover:bg-green-800 enabled:hover:shadow-md enabled:active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-green-400 disabled:cursor-not-allowed disabled:opacity-50">{exportingOrder ? "Generando..." : `Exportar pedido definitivo (${draftPositive})`}</button>
+                            </div><p className="mt-2 text-xs text-gray-500">El Excel definitivo incluye únicamente las filas con Pedido mayor a 0, aunque estén ocultas por la búsqueda.</p>
+                        </div>
+                    </div>
+                </div>
+            )}
+            <dialog
+                ref={closeOrderDialogRef}
+                aria-labelledby="close-order-title"
+                aria-describedby="close-order-description"
+                className="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-md overflow-hidden rounded-2xl border border-gray-200 bg-white p-0 text-gray-900 shadow-2xl backdrop:bg-black/50 backdrop:backdrop-blur-[1px]"
+            >
+                <div className="h-1.5 bg-red-700" />
+                <div className="p-5 sm:p-6">
+                    <div className="flex items-start gap-4">
+                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-red-50 text-red-700">
+                            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="h-6 w-6">
+                                <path d="M10.3 4.9 2.8 18a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.9a2 2 0 0 0-3.4 0Z" />
+                                <path d="M12 9v4m0 4h.01" />
+                            </svg>
+                        </div>
+                        <div className="min-w-0">
+                            <h2 id="close-order-title" className="text-lg font-extrabold text-gray-900">¿Cerrar el preparador?</h2>
+                            <p id="close-order-description" className="mt-2 text-sm leading-relaxed text-gray-600">Si cerrás el preparador, se perderán las cantidades editadas. Podés continuar preparando el pedido o salir sin conservar los cambios.</p>
+                        </div>
+                    </div>
+                </div>
+                <div className="flex flex-col-reverse gap-2 border-t border-gray-100 bg-gray-50 px-5 py-4 sm:flex-row sm:justify-end sm:px-6">
+                    <button type="button" autoFocus onClick={() => closeOrderDialogRef.current?.close()} className="cursor-pointer rounded-xl border border-gray-300 bg-white px-4 py-2.5 text-sm font-bold text-gray-700 transition-all hover:bg-gray-100 hover:shadow-sm active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400">Continuar editando</button>
+                    <button type="button" onClick={() => { closeOrderDialogRef.current?.close(); setOrderDraft(null); }} className="cursor-pointer rounded-xl bg-red-700 px-4 py-2.5 text-sm font-bold text-white shadow-sm transition-all hover:bg-red-800 hover:shadow-md active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400">Cerrar pedido</button>
+                </div>
+            </dialog>
         </main>
     );
 }
